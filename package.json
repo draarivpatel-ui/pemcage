@@ -1,0 +1,74 @@
+{
+  "name": "pemcage",
+  "version": "1.0.0",
+  "description": "Zero-dependency X.509, PEM, ASN.1 DER, and private-key leakage security firewall",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/draarivpatel-ui/pemcage.git"
+  },
+  "homepage": "https://github.com/draarivpatel-ui/pemcage#readme",
+  "bugs": {
+    "url": "https://github.com/draarivpatel-ui/pemcage/issues"
+  },
+  "type": "module",
+  "main": "./cjs/index.cjs",
+  "module": "./src/index.mjs",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/index.mjs",
+      "require": "./cjs/index.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "pemcage": "bin/pemcage.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "cjs",
+    "types",
+    "examples",
+    "README.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "CODE_OF_CONDUCT.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build:cjs": "node scripts/build-cjs.mjs",
+    "check:cjs": "node scripts/build-cjs.mjs --check",
+    "check:types": "node scripts/check-types.mjs",
+    "smoke": "node scripts/cli-smoke.mjs",
+    "test": "node scripts/run-tests.mjs",
+    "prepack": "node scripts/build-cjs.mjs --check"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "security",
+    "x509",
+    "certificate",
+    "pem",
+    "asn1",
+    "der",
+    "tls",
+    "mtls",
+    "saml",
+    "oidc",
+    "private-key",
+    "secret-scanning",
+    "parser-security",
+    "zero-dependency",
+    "nodejs"
+  ],
+  "author": "draarivpatel-ui",
+  "license": "MIT",
+  "sideEffects": false,
+  "dependencies": {},
+  "devDependencies": {}
+}
