@@ -11,6 +11,7 @@ import {
   DEFAULT_NOW,
   OIDS,
   aiaExtension,
+  algorithmIdentifier,
   basicConstraintsExtension,
   booleanDer,
   buildCertificate,
@@ -23,6 +24,7 @@ import {
   explicitEcSpki,
   extension,
   integer,
+  keyUsageExtension,
   nullDer,
   oid,
   pemBlock,
@@ -56,7 +58,12 @@ function leafExtensions(extra = []) {
 }
 
 function pssParameters(digestOid) {
-  return seq(context(0, seq(oid(digestOid), nullDer()), true));
+  const digestAlgorithm = algorithmIdentifier(digestOid, true);
+  const mgfAlgorithm = seq(oid(OIDS.mgf1), algorithmIdentifier(digestOid, true));
+  return seq(
+    context(0, digestAlgorithm, true),
+    context(1, mgfAlgorithm, true)
+  );
 }
 
 test('safe strict TLS leaf certificate passes from PEM', () => {
@@ -401,7 +408,7 @@ test('ca policy accepts a syntactically valid CA certificate', () => {
   const report = reportFor({
     subject: 'Example Root CA',
     issuer: 'Example Root CA',
-    extensions: [basicConstraintsExtension(true, 0, true)]
+    extensions: [basicConstraintsExtension(true, 0, true), keyUsageExtension(0x06, 1, true)]
   }, { policy: 'ca' });
   assert.equal(report.ok, true);
 });

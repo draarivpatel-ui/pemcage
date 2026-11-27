@@ -1,6 +1,8 @@
 /* RFC 7468 PEM framing, strict Base64 validation, smuggling detection, and private-key leakage guards. */
 
 import { CODE, PEMCAGE_SEVERITY, PemCageError } from './errors.mjs';
+import { parseDerBytes } from './der.mjs';
+import { classifyPrivateKeyRoot, firstSequenceForSecretDetection, hasOpenSshPrivateKeyMagic } from './private-key.mjs';
 import { PEMCAGE_POLICY_KEYS, resolvePolicy } from './policy.mjs';
 import {
   bytesFromInput,
@@ -187,7 +189,10 @@ function validateBase64Body(state, body, bodyOffset) {
   const lines = body.split(/\r\n|\n|\r/u);
   const cleanedParts = [];
   let characterOffset = 0;
-  const nonEmptyLines = lines.filter((line) => line.length > 0);
+  let lastNonEmptyLineIndex = -1;
+  for (let index = 0; index < lines.length; index += 1) {
+    if (lines[index].length > 0) lastNonEmptyLineIndex = index;
+  }
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
     const line = lines[lineIndex];
     const lineStart = bodyOffset + characterOffset;
@@ -212,13 +217,29 @@ function validateBase64Body(state, body, bodyOffset) {
       addFinding(state, CODE.PEM_BASE64_LINE_LENGTH, 'PEM Base64 line exceeds the canonical 64 character width', 'pem.body', severity, lineStart);
     }
     const compact = line.replace(/[ \t\v\f]+/gu, '');
-    if (compact.length < 64 && line !== lines[lines.length - 1] && nonEmptyLines[nonEmptyLines.length - 1] !== line) {
+    if (compact.length < 64 && lineIndex < lastNonEmptyLineIndex) {
       addFinding(state, CODE.PEM_BASE64_LINE_LENGTH, 'PEM Base64 uses a non-canonical short line before the final line', 'pem.body', PEMCAGE_SEVERITY.WARNING, lineStart);
     }
     cleanedParts.push(compact);
   }
   const clean = cleanedParts.join('');
   return strictBase64Decode(clean, state, bodyOffset);
+}
+
+function detectPrivateKeyMaterial(bytes, policy) {
+  if (hasOpenSshPrivateKeyMagic(bytes)) return true;
+  const candidates = [bytes];
+  const firstSequence = firstSequenceForSecretDetection(bytes);
+  if (firstSequence !== null) candidates.push(firstSequence);
+  for (const candidate of candidates) {
+    try {
+      const parsed = parseDerBytes(candidate, policy);
+      if (classifyPrivateKeyRoot(parsed.root) !== null) return true;
+    } catch (error) {
+      if (error instanceof PemCageError && error.code === CODE.DER_PRIVATE_KEY) return true;
+    }
+  }
+  return false;
 }
 
 export function scanPemInternal(input, policy) {
@@ -284,13 +305,19 @@ export function scanPemInternal(input, policy) {
       addFinding(state, CODE.PEM_MISMATCHED_LABEL, 'PEM BEGIN and END labels do not match', 'pem.label', PEMCAGE_SEVERITY.ERROR, endIndex);
     }
     const body = text.slice(bodyStart, endIndex);
-    const privateKey = isPrivateKeyLabel(beginLabel);
+    const labeledPrivateKey = isPrivateKeyLabel(beginLabel);
     let decoded = null;
-    if (privateKey && policy.rejectPrivateKeys) {
+    let embeddedPrivateKey = false;
+    if (labeledPrivateKey && policy.rejectPrivateKeys) {
       addFinding(state, CODE.PEM_PRIVATE_KEY, 'private key material is forbidden by the active policy', 'pem.label', PEMCAGE_SEVERITY.CRITICAL, beginIndex);
     } else {
       decoded = validateBase64Body(state, body, bodyStart);
+      embeddedPrivateKey = decoded !== null && detectPrivateKeyMaterial(decoded, policy);
+      if (embeddedPrivateKey && policy.rejectPrivateKeys) {
+        addFinding(state, CODE.PEM_PRIVATE_KEY, 'private key material is hidden under a public PEM label', 'pem.body', PEMCAGE_SEVERITY.CRITICAL, bodyStart);
+      }
     }
+    const privateKey = labeledPrivateKey || embeddedPrivateKey;
     if (decoded !== null && decoded.length > policy.maxBlockBytes) {
       addFinding(state, CODE.PEM_BLOCK_TOO_LARGE, 'PEM block exceeds the configured decoded byte budget', 'pem.body', PEMCAGE_SEVERITY.ERROR, bodyStart);
     }

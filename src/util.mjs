@@ -5,7 +5,8 @@ import { CODE, PEMCAGE_SEVERITY, PemCageError } from './errors.mjs';
 export const OBJECT_INJECTION_KEYS = Object.freeze([
   '__proto__',
   'constructor',
-  'prototype'
+  'prototype',
+  'toString'
 ]);
 
 export function isPlainObject(value) {
@@ -132,7 +133,8 @@ export function finishAudit(kind, policyName, findings, extra, maxFindings = 150
 
 export function errorToFinding(error, fallbackField) {
   if (error instanceof PemCageError) {
-    return makeFinding(error.code, error.detail, error.field || fallbackField, PEMCAGE_SEVERITY.ERROR, error.offset);
+    const severity = error.code === CODE.DER_PRIVATE_KEY || error.code === CODE.PEM_PRIVATE_KEY ? PEMCAGE_SEVERITY.CRITICAL : PEMCAGE_SEVERITY.ERROR;
+    return makeFinding(error.code, error.detail, error.field || fallbackField, severity, error.offset);
   }
   return makeFinding(CODE.INVALID_INPUT, 'input could not be processed safely', fallbackField);
 }
@@ -178,5 +180,5 @@ export function hexLower(bytes) {
 
 export function isPrivateKeyLabel(label) {
   const normalized = label.toUpperCase().replace(/\s+/gu, ' ').trim();
-  return normalized === 'PGP PRIVATE KEY BLOCK' || normalized.endsWith('PRIVATE KEY');
+  return normalized.split(/[ -]+/u).includes('PRIVATE');
 }

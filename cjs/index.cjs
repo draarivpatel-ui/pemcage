@@ -58,6 +58,7 @@ const PEMCAGE_ERROR_CODES = Object.freeze({
   DER_OID_MALFORMED: 'PEMCAGE_DER_OID_MALFORMED',
   DER_UNIVERSAL_ENCODING_INVALID: 'PEMCAGE_DER_UNIVERSAL_ENCODING_INVALID',
   DER_VALUE_INVALID: 'PEMCAGE_DER_VALUE_INVALID',
+  DER_PRIVATE_KEY: 'PEMCAGE_DER_PRIVATE_KEY',
 
   X509_STRUCTURE_INVALID: 'PEMCAGE_X509_STRUCTURE_INVALID',
   X509_VERSION_INVALID: 'PEMCAGE_X509_VERSION_INVALID',
@@ -79,6 +80,9 @@ const PEMCAGE_ERROR_CODES = Object.freeze({
   X509_VALIDITY_TOO_LONG: 'PEMCAGE_X509_VALIDITY_TOO_LONG',
   X509_DUPLICATE_EXTENSION: 'PEMCAGE_X509_DUPLICATE_EXTENSION',
   X509_EXTENSION_INVALID: 'PEMCAGE_X509_EXTENSION_INVALID',
+  X509_CRITICAL_EXTENSION_UNKNOWN: 'PEMCAGE_X509_CRITICAL_EXTENSION_UNKNOWN',
+  X509_KEY_USAGE_INVALID: 'PEMCAGE_X509_KEY_USAGE_INVALID',
+  X509_NAME_INVALID: 'PEMCAGE_X509_NAME_INVALID',
   X509_BASIC_CONSTRAINTS_INVALID: 'PEMCAGE_X509_BASIC_CONSTRAINTS_INVALID',
   X509_CA_LEAF_DENIED: 'PEMCAGE_X509_CA_LEAF_DENIED',
   X509_CA_REQUIRED: 'PEMCAGE_X509_CA_REQUIRED',
@@ -97,6 +101,7 @@ const PEMCAGE_ERROR_CODES = Object.freeze({
   X509_CHAIN_TOO_LONG: 'PEMCAGE_X509_CHAIN_TOO_LONG',
   X509_CHAIN_EMPTY: 'PEMCAGE_X509_CHAIN_EMPTY',
   X509_CHAIN_DUPLICATE: 'PEMCAGE_X509_CHAIN_DUPLICATE',
+  X509_CHAIN_LOOP: 'PEMCAGE_X509_CHAIN_LOOP',
   X509_CHAIN_ORDER_INVALID: 'PEMCAGE_X509_CHAIN_ORDER_INVALID',
   X509_CHAIN_CA_MISSING: 'PEMCAGE_X509_CHAIN_CA_MISSING',
   X509_CHAIN_INCOMPLETE: 'PEMCAGE_X509_CHAIN_INCOMPLETE',
@@ -154,16 +159,136 @@ __exports["PemCageError"] = PemCageError;
 return __exports;
 })();
 
-/* src/util.mjs */
+/* src/private-key.mjs */
 
 const __pemcageModule1 = (() => {
+/* Structural detectors for private-key material hidden under public labels. */
+
+const OPENSSH_PRIVATE_KEY_MAGIC = Buffer.from('openssh-key-v1\u0000', 'ascii');
+
+function isUniversal(node, tagNumber) {
+  return node && node.tagClass === 'universal' && node.tagNumber === tagNumber && !node.constructed;
+}
+
+function isSequence(node) {
+  return node && node.tagClass === 'universal' && node.tagNumber === 16 && node.constructed;
+}
+
+function isInteger(node) {
+  return isUniversal(node, 2);
+}
+
+function isOctetString(node) {
+  return isUniversal(node, 4);
+}
+
+function integerIs(node, value) {
+  if (!isInteger(node) || node.value.length === 0 || node.value.length > 2) return false;
+  let current = 0;
+  for (const byte of node.value) current = current * 256 + byte;
+  return current === value;
+}
+
+function algorithmIdentifierShape(node) {
+  return isSequence(node) && node.children.length >= 1 && isUniversal(node.children[0], 6);
+}
+
+function hasOpenSshPrivateKeyMagic(bytes) {
+  if (bytes.length < OPENSSH_PRIVATE_KEY_MAGIC.length) return false;
+  for (let index = 0; index < OPENSSH_PRIVATE_KEY_MAGIC.length; index += 1) {
+    if (bytes[index] !== OPENSSH_PRIVATE_KEY_MAGIC[index]) return false;
+  }
+  return true;
+}
+
+function classifyPrivateKeyRoot(root) {
+  if (!isSequence(root)) return null;
+  const children = root.children;
+
+  if (children.length >= 9 && children.slice(0, 9).every(isInteger) && (integerIs(children[0], 0) || integerIs(children[0], 1))) {
+    return 'PKCS#1 RSA';
+  }
+
+  if (children.length === 6 && children.every(isInteger) && integerIs(children[0], 0)) {
+    return 'DSA';
+  }
+
+  if ((children.length === 3 || children.length === 4) &&
+    (integerIs(children[0], 0) || integerIs(children[0], 1)) &&
+    algorithmIdentifierShape(children[1]) &&
+    isOctetString(children[2]) &&
+    (children.length === 3 || (children[3].tagClass === 'context' && children[3].tagNumber === 0))) {
+    return 'PKCS#8';
+  }
+
+  if (children.length === 2 && algorithmIdentifierShape(children[0]) && isOctetString(children[1])) {
+    return 'encrypted PKCS#8';
+  }
+
+  const sec1Options = children.slice(2);
+  const sec1OptionTags = sec1Options.map((child) => child.tagNumber);
+  if (children.length >= 2 && children.length <= 4 &&
+    integerIs(children[0], 1) &&
+    isOctetString(children[1]) &&
+    sec1Options.every((child) => child.tagClass === 'context' && (child.tagNumber === 0 || child.tagNumber === 1)) &&
+    new Set(sec1OptionTags).size === sec1OptionTags.length &&
+    sec1OptionTags.every((tag, index) => index === 0 || tag > sec1OptionTags[index - 1])) {
+    return 'SEC1 EC';
+  }
+
+  return null;
+}
+
+function canonicalSequenceTlv(body) {
+  const length = body.length;
+  if (length < 128) return Buffer.concat([Buffer.from([0x30, length]), body]);
+  const lengthBytes = [];
+  let remaining = length;
+  while (remaining > 0) {
+    lengthBytes.unshift(remaining & 0xff);
+    remaining = Math.floor(remaining / 256);
+  }
+  return Buffer.concat([Buffer.from([0x30, 0x80 + lengthBytes.length, ...lengthBytes]), body]);
+}
+
+function firstSequenceForSecretDetection(bytes) {
+  if (bytes.length < 2 || bytes[0] !== 0x30) return null;
+  const firstLength = bytes[1];
+  let length;
+  let valueOffset;
+  if ((firstLength & 0x80) === 0) {
+    length = firstLength;
+    valueOffset = 2;
+  } else {
+    const count = firstLength & 0x7f;
+    if (count === 0 || count > 8 || bytes.length < 2 + count) return null;
+    length = 0;
+    for (let index = 0; index < count; index += 1) length = length * 256 + bytes[2 + index];
+    if (!Number.isSafeInteger(length)) return null;
+    valueOffset = 2 + count;
+  }
+  const end = valueOffset + length;
+  if (!Number.isSafeInteger(end) || end > bytes.length) return null;
+  return canonicalSequenceTlv(bytes.subarray(valueOffset, end));
+}
+const __exports = Object.create(null);
+__exports["hasOpenSshPrivateKeyMagic"] = hasOpenSshPrivateKeyMagic;
+__exports["classifyPrivateKeyRoot"] = classifyPrivateKeyRoot;
+__exports["firstSequenceForSecretDetection"] = firstSequenceForSecretDetection;
+return __exports;
+})();
+
+/* src/util.mjs */
+
+const __pemcageModule2 = (() => {
 const { CODE, PEMCAGE_SEVERITY, PemCageError } = __pemcageModule0;
 /* Shared validation, copying, freezing, reporting, and terminal output helpers. */
 
 const OBJECT_INJECTION_KEYS = Object.freeze([
   '__proto__',
   'constructor',
-  'prototype'
+  'prototype',
+  'toString'
 ]);
 
 function isPlainObject(value) {
@@ -290,7 +415,8 @@ function finishAudit(kind, policyName, findings, extra, maxFindings = 150) {
 
 function errorToFinding(error, fallbackField) {
   if (error instanceof PemCageError) {
-    return makeFinding(error.code, error.detail, error.field || fallbackField, PEMCAGE_SEVERITY.ERROR, error.offset);
+    const severity = error.code === CODE.DER_PRIVATE_KEY || error.code === CODE.PEM_PRIVATE_KEY ? PEMCAGE_SEVERITY.CRITICAL : PEMCAGE_SEVERITY.ERROR;
+    return makeFinding(error.code, error.detail, error.field || fallbackField, severity, error.offset);
   }
   return makeFinding(CODE.INVALID_INPUT, 'input could not be processed safely', fallbackField);
 }
@@ -336,7 +462,7 @@ function hexLower(bytes) {
 
 function isPrivateKeyLabel(label) {
   const normalized = label.toUpperCase().replace(/\s+/gu, ' ').trim();
-  return normalized === 'PGP PRIVATE KEY BLOCK' || normalized.endsWith('PRIVATE KEY');
+  return normalized.split(/[ -]+/u).includes('PRIVATE');
 }
 const __exports = Object.create(null);
 __exports["OBJECT_INJECTION_KEYS"] = OBJECT_INJECTION_KEYS;
@@ -359,9 +485,9 @@ return __exports;
 
 /* src/policy.mjs */
 
-const __pemcageModule2 = (() => {
+const __pemcageModule3 = (() => {
 const { CODE, PemCageError } = __pemcageModule0;
-const { deepFreeze, isPlainObject, scanPrototypeKeys } = __pemcageModule1;
+const { deepFreeze, isPlainObject, scanPrototypeKeys } = __pemcageModule2;
 /* Frozen security policy presets and validated custom policy construction. */
 
 const BOOLEAN_KEYS = Object.freeze([
@@ -610,10 +736,11 @@ return __exports;
 
 /* src/der.mjs */
 
-const __pemcageModule3 = (() => {
+const __pemcageModule4 = (() => {
 const { CODE, PEMCAGE_SEVERITY, PemCageError } = __pemcageModule0;
-const { PEMCAGE_POLICY_KEYS, resolvePolicy } = __pemcageModule2;
-const { bytesFromInput, deepFreeze, errorToFinding, finishAudit, makeFinding, validateOptionsObject } = __pemcageModule1;
+const { classifyPrivateKeyRoot, hasOpenSshPrivateKeyMagic } = __pemcageModule1;
+const { PEMCAGE_POLICY_KEYS, resolvePolicy } = __pemcageModule3;
+const { bytesFromInput, deepFreeze, errorToFinding, finishAudit, makeFinding, validateOptionsObject } = __pemcageModule2;
 /* Iterative strict ASN.1 DER TLV parser with depth, node, and byte budgets. */
 
 const DER_OPTION_KEYS = Object.freeze(['policy', ...PEMCAGE_POLICY_KEYS]);
@@ -911,6 +1038,9 @@ function readHeader(bytes, offset) {
 
 function parseDerBytes(bytes, policy) {
   if (bytes.length === 0) fail(CODE.DER_TRUNCATED, 'DER input is empty', 0);
+  if (policy.rejectPrivateKeys && hasOpenSshPrivateKeyMagic(bytes)) {
+    fail(CODE.DER_PRIVATE_KEY, 'input encodes OpenSSH private key material', 0);
+  }
   let offset = 0;
   let root = null;
   let nodeCount = 0;
@@ -966,6 +1096,12 @@ function parseDerBytes(bytes, policy) {
   }
   if (root.endOffset !== bytes.length) {
     fail(CODE.DER_TRAILING_DATA, 'DER input contains trailing garbage after the root TLV', root.endOffset);
+  }
+  if (policy.rejectPrivateKeys) {
+    const privateKeyKind = classifyPrivateKeyRoot(root);
+    if (privateKeyKind !== null) {
+      fail(CODE.DER_PRIVATE_KEY, 'DER input encodes ' + privateKeyKind + ' private key material', 0);
+    }
   }
   return {
     root,
@@ -1066,10 +1202,12 @@ return __exports;
 
 /* src/pem.mjs */
 
-const __pemcageModule4 = (() => {
+const __pemcageModule5 = (() => {
 const { CODE, PEMCAGE_SEVERITY, PemCageError } = __pemcageModule0;
-const { PEMCAGE_POLICY_KEYS, resolvePolicy } = __pemcageModule2;
-const { bytesFromInput, deepFreeze, errorToFinding, finishAudit, hasErrorFinding, isPrivateKeyLabel, makeFinding, validateOptionsObject } = __pemcageModule1;
+const { parseDerBytes } = __pemcageModule4;
+const { classifyPrivateKeyRoot, firstSequenceForSecretDetection, hasOpenSshPrivateKeyMagic } = __pemcageModule1;
+const { PEMCAGE_POLICY_KEYS, resolvePolicy } = __pemcageModule3;
+const { bytesFromInput, deepFreeze, errorToFinding, finishAudit, hasErrorFinding, isPrivateKeyLabel, makeFinding, validateOptionsObject } = __pemcageModule2;
 /* RFC 7468 PEM framing, strict Base64 validation, smuggling detection, and private-key leakage guards. */
 
 const PEM_OPTION_KEYS = Object.freeze(['policy', ...PEMCAGE_POLICY_KEYS]);
@@ -1246,7 +1384,10 @@ function validateBase64Body(state, body, bodyOffset) {
   const lines = body.split(/\r\n|\n|\r/u);
   const cleanedParts = [];
   let characterOffset = 0;
-  const nonEmptyLines = lines.filter((line) => line.length > 0);
+  let lastNonEmptyLineIndex = -1;
+  for (let index = 0; index < lines.length; index += 1) {
+    if (lines[index].length > 0) lastNonEmptyLineIndex = index;
+  }
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
     const line = lines[lineIndex];
     const lineStart = bodyOffset + characterOffset;
@@ -1271,13 +1412,29 @@ function validateBase64Body(state, body, bodyOffset) {
       addFinding(state, CODE.PEM_BASE64_LINE_LENGTH, 'PEM Base64 line exceeds the canonical 64 character width', 'pem.body', severity, lineStart);
     }
     const compact = line.replace(/[ \t\v\f]+/gu, '');
-    if (compact.length < 64 && line !== lines[lines.length - 1] && nonEmptyLines[nonEmptyLines.length - 1] !== line) {
+    if (compact.length < 64 && lineIndex < lastNonEmptyLineIndex) {
       addFinding(state, CODE.PEM_BASE64_LINE_LENGTH, 'PEM Base64 uses a non-canonical short line before the final line', 'pem.body', PEMCAGE_SEVERITY.WARNING, lineStart);
     }
     cleanedParts.push(compact);
   }
   const clean = cleanedParts.join('');
   return strictBase64Decode(clean, state, bodyOffset);
+}
+
+function detectPrivateKeyMaterial(bytes, policy) {
+  if (hasOpenSshPrivateKeyMagic(bytes)) return true;
+  const candidates = [bytes];
+  const firstSequence = firstSequenceForSecretDetection(bytes);
+  if (firstSequence !== null) candidates.push(firstSequence);
+  for (const candidate of candidates) {
+    try {
+      const parsed = parseDerBytes(candidate, policy);
+      if (classifyPrivateKeyRoot(parsed.root) !== null) return true;
+    } catch (error) {
+      if (error instanceof PemCageError && error.code === CODE.DER_PRIVATE_KEY) return true;
+    }
+  }
+  return false;
 }
 
 function scanPemInternal(input, policy) {
@@ -1343,13 +1500,19 @@ function scanPemInternal(input, policy) {
       addFinding(state, CODE.PEM_MISMATCHED_LABEL, 'PEM BEGIN and END labels do not match', 'pem.label', PEMCAGE_SEVERITY.ERROR, endIndex);
     }
     const body = text.slice(bodyStart, endIndex);
-    const privateKey = isPrivateKeyLabel(beginLabel);
+    const labeledPrivateKey = isPrivateKeyLabel(beginLabel);
     let decoded = null;
-    if (privateKey && policy.rejectPrivateKeys) {
+    let embeddedPrivateKey = false;
+    if (labeledPrivateKey && policy.rejectPrivateKeys) {
       addFinding(state, CODE.PEM_PRIVATE_KEY, 'private key material is forbidden by the active policy', 'pem.label', PEMCAGE_SEVERITY.CRITICAL, beginIndex);
     } else {
       decoded = validateBase64Body(state, body, bodyStart);
+      embeddedPrivateKey = decoded !== null && detectPrivateKeyMaterial(decoded, policy);
+      if (embeddedPrivateKey && policy.rejectPrivateKeys) {
+        addFinding(state, CODE.PEM_PRIVATE_KEY, 'private key material is hidden under a public PEM label', 'pem.body', PEMCAGE_SEVERITY.CRITICAL, bodyStart);
+      }
     }
+    const privateKey = labeledPrivateKey || embeddedPrivateKey;
     if (decoded !== null && decoded.length > policy.maxBlockBytes) {
       addFinding(state, CODE.PEM_BLOCK_TOO_LARGE, 'PEM block exceeds the configured decoded byte budget', 'pem.body', PEMCAGE_SEVERITY.ERROR, bodyStart);
     }
@@ -1439,7 +1602,7 @@ return __exports;
 
 /* src/network.mjs */
 
-const __pemcageModule5 = (() => {
+const __pemcageModule6 = (() => {
 /* Minimal IP and host classification used for certificate URL and SAN SSRF checks. */
 
 function parseIpv4Address(text) {
@@ -1610,13 +1773,13 @@ return __exports;
 
 /* src/x509.mjs */
 
-const __pemcageModule6 = (() => {
+const __pemcageModule7 = (() => {
 const { CODE, PEMCAGE_SEVERITY, PemCageError } = __pemcageModule0;
-const { decodeOidBytes, parseDerBytes, scanDerInternal } = __pemcageModule3;
-const { classifyIpAddress, isCloudMetadataIpv4, isInternalHostname, normalizeUrlHostname } = __pemcageModule5;
-const { scanPemInternal } = __pemcageModule4;
-const { createPemPolicy, PEMCAGE_POLICY_KEYS, resolvePolicy } = __pemcageModule2;
-const { bytesFromInput, deepFreeze, errorToFinding, finishAudit, hasErrorFinding, hexLower, makeFinding, normalizeNow, validateOptionsObject } = __pemcageModule1;
+const { decodeOidBytes, parseDerBytes, scanDerInternal } = __pemcageModule4;
+const { classifyIpAddress, isCloudMetadataIpv4, isInternalHostname, normalizeUrlHostname } = __pemcageModule6;
+const { scanPemInternal } = __pemcageModule5;
+const { createPemPolicy, PEMCAGE_POLICY_KEYS, resolvePolicy } = __pemcageModule3;
+const { bytesFromInput, deepFreeze, errorToFinding, finishAudit, hasErrorFinding, hexLower, makeFinding, normalizeNow, validateOptionsObject } = __pemcageModule2;
 const { createHash } = require("node:crypto");
 const { TextDecoder } = require("node:util");
 /* X.509 certificate structure decoding and security policy enforcement. */
@@ -1634,10 +1797,20 @@ const OID = Object.freeze({
   EKU_SERVER_AUTH: '1.3.6.1.5.5.7.3.1',
   EKU_CLIENT_AUTH: '1.3.6.1.5.5.7.3.2',
   SHA1: '1.3.14.3.2.26',
+  MGF1: '1.2.840.113549.1.1.8',
   SHA256: '2.16.840.1.101.3.4.2.1',
   SHA384: '2.16.840.1.101.3.4.2.2',
   SHA512: '2.16.840.1.101.3.4.2.3'
 });
+
+const PROCESSED_CRITICAL_EXTENSION_OIDS = new Set([
+  OID.BASIC_CONSTRAINTS,
+  OID.SUBJECT_ALT_NAME,
+  OID.AUTHORITY_INFO_ACCESS,
+  OID.CRL_DISTRIBUTION_POINTS,
+  OID.KEY_USAGE,
+  OID.EXTENDED_KEY_USAGE
+]);
 
 const SIGNATURE_ALGORITHMS = Object.freeze({
   '1.2.840.113549.1.1.2': { name: 'md2WithRSAEncryption', secure: false, family: 'rsa' },
@@ -1751,6 +1924,16 @@ function decodeDirectoryString(node) {
   return null;
 }
 
+function hasUnsafeNameCharacters(text) {
+  for (const character of text) {
+    const codePoint = character.codePointAt(0);
+    if (codePoint >= 0xd800 && codePoint <= 0xdfff) return true;
+    if (codePoint <= 0x1f || (codePoint >= 0x7f && codePoint <= 0x9f)) return true;
+    if (codePoint === 0x00ad || (codePoint >= 0x200b && codePoint <= 0x200f) || (codePoint >= 0x202a && codePoint <= 0x202e) || (codePoint >= 0x2066 && codePoint <= 0x2069) || codePoint === 0xfeff) return true;
+  }
+  return false;
+}
+
 function decodeName(node) {
   expectSequence(node, 'Name');
   const parts = [];
@@ -1763,6 +1946,9 @@ function decodeName(node) {
       const oid = decodeOidBytes(attribute.children[0].value);
       const text = decodeDirectoryString(attribute.children[1]);
       if (oid === null || text === null) structureError('X.509 name attribute is malformed', attribute);
+      if (hasUnsafeNameCharacters(text)) {
+        structureError('X.509 name attribute contains control, surrogate, or bidirectional characters', attribute.children[1], CODE.X509_NAME_INVALID);
+      }
       const shortName = ATTRIBUTE_NAMES[oid] || oid;
       parts.push(shortName + '=' + text);
     }
@@ -1848,6 +2034,7 @@ function decodeBasicConstraints(node) {
 
 function decodeGeneralNames(node) {
   expectSequence(node, 'GeneralNames');
+  if (node.children.length === 0) structureError('GeneralNames must contain at least one name', node, CODE.X509_SAN_INVALID);
   const names = [];
   for (const child of node.children) {
     if (child.tagClass !== 'context' || child.constructed && ![4, 0].includes(child.tagNumber)) {
@@ -1913,6 +2100,38 @@ function decodeEku(node) {
   return usages;
 }
 
+function decodeKeyUsage(node) {
+  expectUniversal(node, 3, false, 'KeyUsage');
+  if (node.value.length < 2) structureError('KeyUsage must contain at least one bit', node, CODE.X509_KEY_USAGE_INVALID);
+  const unused = node.value[0];
+  if (unused > 7) structureError('KeyUsage BIT STRING has an invalid unused-bit count', node, CODE.X509_KEY_USAGE_INVALID);
+  const totalBits = (node.value.length - 1) * 8 - unused;
+  const names = [
+    'digitalSignature',
+    'nonRepudiation',
+    'keyEncipherment',
+    'dataEncipherment',
+    'keyAgreement',
+    'keyCertSign',
+    'crlSign',
+    'encipherOnly',
+    'decipherOnly'
+  ];
+  const usage = {};
+  let anyRecognized = false;
+  for (let bit = 0; bit < names.length; bit += 1) {
+    let enabled = false;
+    if (bit < totalBits) {
+      const byte = node.value[1 + Math.floor(bit / 8)];
+      enabled = (byte & (0x80 >> (bit % 8))) !== 0;
+    }
+    usage[names[bit]] = enabled;
+    if (enabled) anyRecognized = true;
+  }
+  if (!anyRecognized) structureError('KeyUsage does not enable any recognized key usage bit', node, CODE.X509_KEY_USAGE_INVALID);
+  return usage;
+}
+
 function decodeExtension(node, policy) {
   expectSequence(node, 'Extension');
   if (node.children.length < 2 || node.children.length > 3) {
@@ -1948,6 +2167,7 @@ function decodeExtension(node, policy) {
       extension.crlDistributionPointUrls = urls;
     }
     if (oid === OID.EXTENDED_KEY_USAGE) extension.extendedKeyUsages = decodeEku(valueNode);
+    if (oid === OID.KEY_USAGE) extension.keyUsage = decodeKeyUsage(valueNode);
   } catch (error) {
     if (error instanceof PemCageError) throw error;
     structureError('X.509 extension could not be decoded', node, CODE.X509_EXTENSION_INVALID);
@@ -2055,6 +2275,81 @@ function collectOidStrings(node, output) {
   }
 }
 
+function looseAlgorithmIdentifier(node) {
+  if (!node || node.tagClass !== 'universal' || node.tagNumber !== 16 || !node.constructed) return null;
+  if (node.children.length < 1 || node.children.length > 2) return null;
+  const first = node.children[0];
+  if (!first || first.tagClass !== 'universal' || first.tagNumber !== 6 || first.constructed) return null;
+  const oid = decodeOidBytes(first.value);
+  if (oid === null) return null;
+  return {
+    oid,
+    params: node.children.length === 2 ? node.children[1] : null
+  };
+}
+
+function explicitWrapperAlgorithm(node) {
+  if (!node || node.tagClass !== 'context' || !node.constructed || node.children.length !== 1) return null;
+  return looseAlgorithmIdentifier(node.children[0]);
+}
+
+function pssDigestFromAlgorithm(node) {
+  const algorithm = looseAlgorithmIdentifier(node);
+  if (algorithm === null) return null;
+  if (![OID.SHA256, OID.SHA384, OID.SHA512].includes(algorithm.oid)) return null;
+  if (algorithm.params !== null && !(algorithm.params.tagClass === 'universal' && algorithm.params.tagNumber === 5 && algorithm.params.length === 0)) return null;
+  return algorithm.oid;
+}
+
+function unsignedIntegerBytesAreValidNegativeFree(node) {
+  return node && node.tagClass === 'universal' && node.tagNumber === 2 && !node.constructed && node.value.length > 0 && (node.value[0] & 0x80) === 0;
+}
+
+function analyzePssParameters(params) {
+  if (params === null) return { malformed: false, insecureSha1: true };
+  if (params.tagClass !== 'universal' || params.tagNumber !== 16 || !params.constructed) return { malformed: true, insecureSha1: false };
+  const fields = new Map();
+  let previousTag = -1;
+  for (const child of params.children) {
+    if (child.tagClass !== 'context' || !child.constructed || child.tagNumber > 3 || fields.has(child.tagNumber) || child.tagNumber <= previousTag) {
+      return { malformed: true, insecureSha1: false };
+    }
+    previousTag = child.tagNumber;
+    fields.set(child.tagNumber, child);
+  }
+  for (const tag of [2, 3]) {
+    if (fields.has(tag) && fields.get(tag).children.length !== 1) return { malformed: true, insecureSha1: false };
+  }
+  if (fields.has(2) && !unsignedIntegerBytesAreValidNegativeFree(fields.get(2).children[0])) {
+    return { malformed: true, insecureSha1: false };
+  }
+  if (fields.has(3)) {
+    const trailer = fields.get(3).children[0];
+    if (!unsignedIntegerBytesAreValidNegativeFree(trailer) || trailer.value.length !== 1 || trailer.value[0] !== 1) {
+      return { malformed: true, insecureSha1: false };
+    }
+  }
+  const hashField = fields.get(0);
+  const mgfField = fields.get(1);
+  if (!hashField || !mgfField) return { malformed: false, insecureSha1: true };
+  const hashAlgorithm = explicitWrapperAlgorithm(hashField);
+  if (hashAlgorithm === null || hashAlgorithm.params !== null && !(hashAlgorithm.params.tagClass === 'universal' && hashAlgorithm.params.tagNumber === 5 && hashAlgorithm.params.length === 0)) {
+    return { malformed: true, insecureSha1: false };
+  }
+  if (![OID.SHA256, OID.SHA384, OID.SHA512].includes(hashAlgorithm.oid)) {
+    return { malformed: false, insecureSha1: true };
+  }
+  const mgfAlgorithm = explicitWrapperAlgorithm(mgfField);
+  if (mgfAlgorithm === null || mgfAlgorithm.oid !== OID.MGF1 || mgfAlgorithm.params === null) {
+    return { malformed: true, insecureSha1: false };
+  }
+  const mgfDigest = pssDigestFromAlgorithm(mgfAlgorithm.params);
+  if (mgfDigest === null || mgfDigest !== hashAlgorithm.oid) {
+    return { malformed: true, insecureSha1: false };
+  }
+  return { malformed: false, insecureSha1: false };
+}
+
 function auditSignatureAlgorithm(cert, findings) {
   if (cert.tbsSignature.oid !== cert.outerSignature.oid || hexLower(cert.tbsSignature.node.value) !== hexLower(cert.outerSignature.node.value)) {
     add(findings, CODE.X509_SIGNATURE_ALGORITHM_MISMATCH, 'inner and outer signature algorithm encodings differ', 'certificate.signatureAlgorithm', PEMCAGE_SEVERITY.CRITICAL);
@@ -2069,18 +2364,12 @@ function auditSignatureAlgorithm(cert, findings) {
   }
   const params = cert.tbsSignature.params;
   if (metadata.family === 'rsa-pss') {
-    if (params === null) {
-      add(findings, CODE.X509_ALGORITHM_INSECURE, 'RSASSA-PSS without parameters defaults to SHA-1', 'certificate.signatureAlgorithm.parameters', PEMCAGE_SEVERITY.CRITICAL);
-    } else {
-      const oids = [];
-      collectOidStrings(params, oids);
-      if (oids.includes(OID.SHA1)) {
-        add(findings, CODE.X509_ALGORITHM_INSECURE, 'RSASSA-PSS parameters use SHA-1', 'certificate.signatureAlgorithm.parameters', PEMCAGE_SEVERITY.CRITICAL);
-      }
-      const strong = new Set([OID.SHA256, OID.SHA384, OID.SHA512]);
-      if (!oids.some((oid) => strong.has(oid))) {
-        add(findings, CODE.X509_ALGORITHM_PARAMETERS_INVALID, 'RSASSA-PSS parameters do not identify a strong digest', 'certificate.signatureAlgorithm.parameters', PEMCAGE_SEVERITY.ERROR);
-      }
+    const pss = analyzePssParameters(params);
+    if (pss.insecureSha1) {
+      add(findings, CODE.X509_ALGORITHM_INSECURE, 'RSASSA-PSS parameters are absent or use SHA-1 defaults', 'certificate.signatureAlgorithm.parameters', PEMCAGE_SEVERITY.CRITICAL);
+    }
+    if (pss.malformed) {
+      add(findings, CODE.X509_ALGORITHM_PARAMETERS_INVALID, 'RSASSA-PSS parameters are malformed or do not bind a strong digest to MGF1', 'certificate.signatureAlgorithm.parameters', PEMCAGE_SEVERITY.ERROR);
     }
   } else if (metadata.family === 'rsa') {
     if (params !== null && !(params.tagClass === 'universal' && params.tagNumber === 5 && params.length === 0)) {
@@ -2308,6 +2597,7 @@ function auditUrls(cert, policy, findings) {
 function extensionAudit(cert, policy, findings) {
   const seen = new Set();
   let basicConstraints = null;
+  let keyUsageExtension = null;
   let sanPresent = false;
   let ekuPresent = false;
   let ekuUsages = [];
@@ -2315,8 +2605,12 @@ function extensionAudit(cert, policy, findings) {
     if (seen.has(extension.oid)) {
       add(findings, CODE.X509_DUPLICATE_EXTENSION, 'certificate contains duplicate extension OIDs', 'certificate.extensions', PEMCAGE_SEVERITY.CRITICAL);
     }
+    if (extension.critical && !PROCESSED_CRITICAL_EXTENSION_OIDS.has(extension.oid)) {
+      add(findings, CODE.X509_CRITICAL_EXTENSION_UNKNOWN, 'certificate contains a critical extension that pemcage does not process', 'certificate.extensions', PEMCAGE_SEVERITY.CRITICAL);
+    }
     seen.add(extension.oid);
     if (extension.oid === OID.BASIC_CONSTRAINTS) basicConstraints = extension;
+    if (extension.oid === OID.KEY_USAGE) keyUsageExtension = extension;
     if (extension.oid === OID.SUBJECT_ALT_NAME) sanPresent = true;
     if (extension.oid === OID.EXTENDED_KEY_USAGE) {
       ekuPresent = true;
@@ -2335,6 +2629,13 @@ function extensionAudit(cert, policy, findings) {
     if (bc.ca && !basicConstraints.critical) {
       add(findings, CODE.X509_BASIC_CONSTRAINTS_INVALID, 'BasicConstraints on a CA certificate must be critical', 'certificate.extensions.basicConstraints', PEMCAGE_SEVERITY.ERROR);
     }
+  }
+  const keyUsage = keyUsageExtension ? keyUsageExtension.keyUsage : null;
+  if (isCa && (keyUsage === null || keyUsage.keyCertSign !== true)) {
+    add(findings, CODE.X509_KEY_USAGE_INVALID, 'CA certificate does not assert the keyCertSign key usage', 'certificate.extensions.keyUsage', PEMCAGE_SEVERITY.CRITICAL);
+  }
+  if (!isCa && keyUsage !== null && keyUsage.keyCertSign === true) {
+    add(findings, CODE.X509_KEY_USAGE_INVALID, 'non-CA certificate asserts the keyCertSign key usage', 'certificate.extensions.keyUsage', PEMCAGE_SEVERITY.ERROR);
   }
   if (policy.requireCertificateV3 && cert.version !== 3) {
     add(findings, CODE.X509_VERSION_NOT_V3, 'certificate is not X.509 v3', 'certificate.version', PEMCAGE_SEVERITY.ERROR);
@@ -2604,6 +2905,31 @@ function auditChain(input, options = {}) {
       fingerprints.set(fingerprint, index);
     }
   }
+  const subjectPositions = new Map();
+  for (let index = 0; index < valid.length; index += 1) {
+    const item = valid[index];
+    if (item === null) continue;
+    const key = item.certificate.subjectKey;
+    if (!subjectPositions.has(key)) subjectPositions.set(key, []);
+    subjectPositions.get(key).push(index);
+  }
+  for (const positions of subjectPositions.values()) {
+    if (positions.length > 1) {
+      add(findings, CODE.X509_CHAIN_LOOP, 'certificate chain repeats a subject identity and cannot be a unique linear path', 'chain[' + positions[1] + ']', PEMCAGE_SEVERITY.ERROR);
+    }
+  }
+  for (let index = 0; index < valid.length; index += 1) {
+    const item = valid[index];
+    if (item === null) continue;
+    const issuerPositions = subjectPositions.get(item.certificate.issuerKey) || [];
+    for (const issuerPosition of issuerPositions) {
+      if (item.certificate.selfIssued && issuerPosition === index) continue;
+      if (issuerPosition !== index + 1) {
+        add(findings, CODE.X509_CHAIN_LOOP, 'certificate chain contains an issuer loop or ambiguous branch', 'chain[' + index + ']', PEMCAGE_SEVERITY.ERROR);
+        break;
+      }
+    }
+  }
   if (valid[0] && valid[0].certificate.selfIssued && !policy.allowSelfSignedLeaf) {
     add(findings, CODE.X509_SELF_SIGNED_LEAF, 'leaf certificate is self-signed and self-signed leaves are forbidden', 'chain[0]', PEMCAGE_SEVERITY.ERROR);
   }
@@ -2677,13 +3003,13 @@ return __exports;
 
 /* src/index.mjs */
 
-const __pemcageModule7 = (() => {
+const __pemcageModule8 = (() => {
 const { CODE, PEMCAGE_ERROR_CODES, PEMCAGE_SEVERITY, PemCageError } = __pemcageModule0;
-const { PEMCAGE_DEFAULT_POLICY, PEMCAGE_POLICY_PRESETS, createPemPolicy, getPolicy } = __pemcageModule2;
-const { auditPem, isSafePem, parsePem, validatePem } = __pemcageModule4;
-const { auditDer, decodeOidBytes, isSafeDer, parseDer, validateDer } = __pemcageModule3;
-const { auditCertificate, auditChain, isSafeCertificate, isSafeChain, validateCertificate, validateChain } = __pemcageModule6;
-const { neutralizeForTerminal, neutralizeTerminal } = __pemcageModule1;
+const { PEMCAGE_DEFAULT_POLICY, PEMCAGE_POLICY_PRESETS, createPemPolicy, getPolicy } = __pemcageModule3;
+const { auditPem, isSafePem, parsePem, validatePem } = __pemcageModule5;
+const { auditDer, decodeOidBytes, isSafeDer, parseDer, validateDer } = __pemcageModule4;
+const { auditCertificate, auditChain, isSafeCertificate, isSafeChain, validateCertificate, validateChain } = __pemcageModule7;
+const { neutralizeForTerminal, neutralizeTerminal } = __pemcageModule2;
 /* Public pemcage API. */
 
 const PEMCAGE_VERSION = '1.0.0';
@@ -2718,32 +3044,32 @@ return __exports;
 })();
 
 module.exports = {
-  PEMCAGE_VERSION: __pemcageModule7["PEMCAGE_VERSION"],
-  PEMCAGE_ERROR_CODES: __pemcageModule7["PEMCAGE_ERROR_CODES"],
-  PEMCAGE_SEVERITY: __pemcageModule7["PEMCAGE_SEVERITY"],
-  CODE: __pemcageModule7["CODE"],
-  PemCageError: __pemcageModule7["PemCageError"],
-  PEMCAGE_DEFAULT_POLICY: __pemcageModule7["PEMCAGE_DEFAULT_POLICY"],
-  PEMCAGE_POLICY_PRESETS: __pemcageModule7["PEMCAGE_POLICY_PRESETS"],
-  createPemPolicy: __pemcageModule7["createPemPolicy"],
-  getPolicy: __pemcageModule7["getPolicy"],
-  parsePem: __pemcageModule7["parsePem"],
-  auditPem: __pemcageModule7["auditPem"],
-  validatePem: __pemcageModule7["validatePem"],
-  isSafePem: __pemcageModule7["isSafePem"],
-  parseDer: __pemcageModule7["parseDer"],
-  auditDer: __pemcageModule7["auditDer"],
-  validateDer: __pemcageModule7["validateDer"],
-  isSafeDer: __pemcageModule7["isSafeDer"],
-  decodeOidBytes: __pemcageModule7["decodeOidBytes"],
-  auditCertificate: __pemcageModule7["auditCertificate"],
-  validateCertificate: __pemcageModule7["validateCertificate"],
-  isSafeCertificate: __pemcageModule7["isSafeCertificate"],
-  auditChain: __pemcageModule7["auditChain"],
-  validateChain: __pemcageModule7["validateChain"],
-  isSafeChain: __pemcageModule7["isSafeChain"],
-  neutralizeTerminal: __pemcageModule7["neutralizeTerminal"],
-  neutralizeForTerminal: __pemcageModule7["neutralizeForTerminal"],
+  PEMCAGE_VERSION: __pemcageModule8["PEMCAGE_VERSION"],
+  PEMCAGE_ERROR_CODES: __pemcageModule8["PEMCAGE_ERROR_CODES"],
+  PEMCAGE_SEVERITY: __pemcageModule8["PEMCAGE_SEVERITY"],
+  CODE: __pemcageModule8["CODE"],
+  PemCageError: __pemcageModule8["PemCageError"],
+  PEMCAGE_DEFAULT_POLICY: __pemcageModule8["PEMCAGE_DEFAULT_POLICY"],
+  PEMCAGE_POLICY_PRESETS: __pemcageModule8["PEMCAGE_POLICY_PRESETS"],
+  createPemPolicy: __pemcageModule8["createPemPolicy"],
+  getPolicy: __pemcageModule8["getPolicy"],
+  parsePem: __pemcageModule8["parsePem"],
+  auditPem: __pemcageModule8["auditPem"],
+  validatePem: __pemcageModule8["validatePem"],
+  isSafePem: __pemcageModule8["isSafePem"],
+  parseDer: __pemcageModule8["parseDer"],
+  auditDer: __pemcageModule8["auditDer"],
+  validateDer: __pemcageModule8["validateDer"],
+  isSafeDer: __pemcageModule8["isSafeDer"],
+  decodeOidBytes: __pemcageModule8["decodeOidBytes"],
+  auditCertificate: __pemcageModule8["auditCertificate"],
+  validateCertificate: __pemcageModule8["validateCertificate"],
+  isSafeCertificate: __pemcageModule8["isSafeCertificate"],
+  auditChain: __pemcageModule8["auditChain"],
+  validateChain: __pemcageModule8["validateChain"],
+  isSafeChain: __pemcageModule8["isSafeChain"],
+  neutralizeTerminal: __pemcageModule8["neutralizeTerminal"],
+  neutralizeForTerminal: __pemcageModule8["neutralizeForTerminal"],
 };
 
 module.exports.default = module.exports;

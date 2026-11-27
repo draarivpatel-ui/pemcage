@@ -192,7 +192,7 @@ test('CLI audit-der does not trim hostile trailing whitespace', () => {
   assert.match(result.stdout, /DER_TRAILING_DATA/u);
 });
 
-test('CLI inspect prints terminal-neutralized certificate names', () => {
+test('CLI inspect rejects control-injected certificate names without echoing them', () => {
   const pem = certificatePem({
     subject: 'evil\u202e.example.com',
     extensions: [
@@ -201,9 +201,9 @@ test('CLI inspect prints terminal-neutralized certificate names', () => {
     ]
   });
   const result = runCli(['inspect', '--now', DEFAULT_NOW], pem);
-  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stdout, /X509_NAME_INVALID/u);
   assert.equal(result.stdout.includes('\u202e'), false);
-  assert.equal(result.stdout.includes('\\u202E'), true);
 });
 
 test('CLI audit-chain accepts multiple files', () => {

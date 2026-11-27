@@ -134,6 +134,7 @@ export const OIDS = Object.freeze({
   basicConstraints: '2.5.29.19',
   subjectAltName: '2.5.29.17',
   keyUsage: '2.5.29.15',
+  mgf1: '1.2.840.113549.1.1.8',
   extendedKeyUsage: '2.5.29.37',
   aia: '1.3.6.1.5.5.7.1.1',
   crlDp: '2.5.29.31',
@@ -236,6 +237,10 @@ export function crlDpExtension(urls) {
   return extension(OIDS.crlDp, false, seq(...points));
 }
 
+export function keyUsageExtension(byte, unusedBits, critical = true) {
+  return extension(OIDS.keyUsage, critical, bitString(Buffer.from([byte]), unusedBits));
+}
+
 export function ekuExtension(usages = [OIDS.serverAuth]) {
   return extension(OIDS.extendedKeyUsage, false, seq(...usages.map((usage) => oid(usage))));
 }
@@ -302,8 +307,8 @@ export function buildChain(options = {}) {
     notBefore: options.notBefore || '250101000000Z',
     notAfter: options.notAfter || '260101000000Z'
   };
-  const rootExtensions = [basicConstraintsExtension(true, options.rootPathLen === undefined ? 1 : options.rootPathLen, true)];
-  const intermediateExtensions = [basicConstraintsExtension(true, options.intermediatePathLen === undefined ? 0 : options.intermediatePathLen, true)];
+  const rootExtensions = [basicConstraintsExtension(true, options.rootPathLen === undefined ? 1 : options.rootPathLen, true), keyUsageExtension(0x06, 1, true)];
+  const intermediateExtensions = [basicConstraintsExtension(true, options.intermediatePathLen === undefined ? 0 : options.intermediatePathLen, true), keyUsageExtension(0x06, 1, true)];
   const leafExtensions = [
     basicConstraintsExtension(false, null, false),
     sanExtension([{ type: 'dns', value: options.leafDns || 'www.example.com' }]),

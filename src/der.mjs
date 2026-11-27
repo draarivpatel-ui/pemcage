@@ -1,6 +1,7 @@
 /* Iterative strict ASN.1 DER TLV parser with depth, node, and byte budgets. */
 
 import { CODE, PEMCAGE_SEVERITY, PemCageError } from './errors.mjs';
+import { classifyPrivateKeyRoot, hasOpenSshPrivateKeyMagic } from './private-key.mjs';
 import { PEMCAGE_POLICY_KEYS, resolvePolicy } from './policy.mjs';
 import {
   bytesFromInput,
@@ -306,6 +307,9 @@ function readHeader(bytes, offset) {
 
 export function parseDerBytes(bytes, policy) {
   if (bytes.length === 0) fail(CODE.DER_TRUNCATED, 'DER input is empty', 0);
+  if (policy.rejectPrivateKeys && hasOpenSshPrivateKeyMagic(bytes)) {
+    fail(CODE.DER_PRIVATE_KEY, 'input encodes OpenSSH private key material', 0);
+  }
   let offset = 0;
   let root = null;
   let nodeCount = 0;
@@ -361,6 +365,12 @@ export function parseDerBytes(bytes, policy) {
   }
   if (root.endOffset !== bytes.length) {
     fail(CODE.DER_TRAILING_DATA, 'DER input contains trailing garbage after the root TLV', root.endOffset);
+  }
+  if (policy.rejectPrivateKeys) {
+    const privateKeyKind = classifyPrivateKeyRoot(root);
+    if (privateKeyKind !== null) {
+      fail(CODE.DER_PRIVATE_KEY, 'DER input encodes ' + privateKeyKind + ' private key material', 0);
+    }
   }
   return {
     root,

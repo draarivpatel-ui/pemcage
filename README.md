@@ -6,15 +6,15 @@
 
 - Strict RFC 7468 PEM encapsulation parsing with byte, block-count, and block-size budgets.
 - Detection of PEM smuggling and parser differentials, including hidden text outside markers, mismatched labels, nested BEGIN markers, unclosed blocks, legacy encrypted-PEM headers, malformed Base64, non-zero Base64 padding bits, whitespace smuggling, NUL bytes, control bytes, and non-ASCII input.
-- Private-key leakage guards for private key PEM labels. Findings and errors never include private-key bytes or the Base64 body.
+- Private-key leakage guards for private-key PEM labels and for PKCS#1, PKCS#8, encrypted PKCS#8, SEC1, DSA, and OpenSSH key structures hidden under public labels. Findings and errors never include private-key bytes or the Base64 body.
 - Iterative ASN.1 DER parsing. The parser does not use recursion while scanning input and enforces depth, node, and byte budgets.
 - Strict DER canonicality checks for indefinite lengths, non-minimal lengths, leading zero length octets, trailing garbage, truncations, BOOLEAN values, INTEGER sign extension, BIT STRING padding, malformed OIDs, high-tag encoding, primitive and constructed universal type misuse, and canonical time and string forms.
 - Direct X.509 v1, v2, and v3 structure decoding without delegating security decisions to OpenSSL.
-- Signature algorithm policy that blocks MD2, MD5, SHA-1, DSA, unknown algorithms, and weak RSASSA-PSS parameters while allowing modern RSA, ECDSA, RSASSA-PSS, Ed25519, and Ed448 algorithms.
+- Signature algorithm policy that blocks MD2, MD5, SHA-1, DSA, unknown algorithms, inner-outer algorithm confusion, and RSASSA-PSS parameters that are absent, malformed, SHA-1 based, or not bound to a strong MGF1 digest while allowing modern RSA, ECDSA, RSASSA-PSS, Ed25519, and Ed448 algorithms.
 - Public-key strength policy for RSA size and exponent, named elliptic curves, Ed25519, and Ed448.
 - Validity auditing with configurable time and clock skew, inverted dates, expiration, not-yet-valid certificates, and CA/Browser Forum style leaf lifetime caps.
-- X.509 extension auditing for duplicate extension OIDs, BasicConstraints, CA leaf misuse, missing SANs, wildcard breadth, private or metadata IP SANs, cleartext URLs, and loopback, private-network, or internal AIA and CRL distribution point URLs.
-- Chain auditing for length caps, duplicates, leaf-to-root ordering, CA constraints, pathLenConstraint, incomplete chains, and self-signed leaves.
+- X.509 extension auditing for duplicate extension OIDs, unprocessed critical extensions, BasicConstraints, keyUsage and keyCertSign consistency, CA leaf misuse, empty or missing SANs, wildcard breadth, private or metadata IP SANs, cleartext URLs, and loopback, private-network, or internal AIA and CRL distribution point URLs. Distinguished names reject NUL, control, surrogate, and bidirectional characters that enable injection or display confusion.
+- Chain auditing for length caps, duplicates, issuer loops, repeated subject identities, leaf-to-root ordering, CA constraints, pathLenConstraint, incomplete chains, and self-signed leaves.
 - Prototype-pollution resistant option handling, typed errors, frozen policy objects, frozen reports, and fail-closed finding truncation.
 
 ## Install

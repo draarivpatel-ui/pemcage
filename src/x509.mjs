@@ -32,10 +32,20 @@ const OID = Object.freeze({
   EKU_SERVER_AUTH: '1.3.6.1.5.5.7.3.1',
   EKU_CLIENT_AUTH: '1.3.6.1.5.5.7.3.2',
   SHA1: '1.3.14.3.2.26',
+  MGF1: '1.2.840.113549.1.1.8',
   SHA256: '2.16.840.1.101.3.4.2.1',
   SHA384: '2.16.840.1.101.3.4.2.2',
   SHA512: '2.16.840.1.101.3.4.2.3'
 });
+
+const PROCESSED_CRITICAL_EXTENSION_OIDS = new Set([
+  OID.BASIC_CONSTRAINTS,
+  OID.SUBJECT_ALT_NAME,
+  OID.AUTHORITY_INFO_ACCESS,
+  OID.CRL_DISTRIBUTION_POINTS,
+  OID.KEY_USAGE,
+  OID.EXTENDED_KEY_USAGE
+]);
 
 const SIGNATURE_ALGORITHMS = Object.freeze({
   '1.2.840.113549.1.1.2': { name: 'md2WithRSAEncryption', secure: false, family: 'rsa' },
@@ -149,6 +159,16 @@ function decodeDirectoryString(node) {
   return null;
 }
 
+function hasUnsafeNameCharacters(text) {
+  for (const character of text) {
+    const codePoint = character.codePointAt(0);
+    if (codePoint >= 0xd800 && codePoint <= 0xdfff) return true;
+    if (codePoint <= 0x1f || (codePoint >= 0x7f && codePoint <= 0x9f)) return true;
+    if (codePoint === 0x00ad || (codePoint >= 0x200b && codePoint <= 0x200f) || (codePoint >= 0x202a && codePoint <= 0x202e) || (codePoint >= 0x2066 && codePoint <= 0x2069) || codePoint === 0xfeff) return true;
+  }
+  return false;
+}
+
 function decodeName(node) {
   expectSequence(node, 'Name');
   const parts = [];
@@ -161,6 +181,9 @@ function decodeName(node) {
       const oid = decodeOidBytes(attribute.children[0].value);
       const text = decodeDirectoryString(attribute.children[1]);
       if (oid === null || text === null) structureError('X.509 name attribute is malformed', attribute);
+      if (hasUnsafeNameCharacters(text)) {
+        structureError('X.509 name attribute contains control, surrogate, or bidirectional characters', attribute.children[1], CODE.X509_NAME_INVALID);
+      }
       const shortName = ATTRIBUTE_NAMES[oid] || oid;
       parts.push(shortName + '=' + text);
     }
@@ -246,6 +269,7 @@ function decodeBasicConstraints(node) {
 
 function decodeGeneralNames(node) {
   expectSequence(node, 'GeneralNames');
+  if (node.children.length === 0) structureError('GeneralNames must contain at least one name', node, CODE.X509_SAN_INVALID);
   const names = [];
   for (const child of node.children) {
     if (child.tagClass !== 'context' || child.constructed && ![4, 0].includes(child.tagNumber)) {
@@ -311,6 +335,38 @@ function decodeEku(node) {
   return usages;
 }
 
+function decodeKeyUsage(node) {
+  expectUniversal(node, 3, false, 'KeyUsage');
+  if (node.value.length < 2) structureError('KeyUsage must contain at least one bit', node, CODE.X509_KEY_USAGE_INVALID);
+  const unused = node.value[0];
+  if (unused > 7) structureError('KeyUsage BIT STRING has an invalid unused-bit count', node, CODE.X509_KEY_USAGE_INVALID);
+  const totalBits = (node.value.length - 1) * 8 - unused;
+  const names = [
+    'digitalSignature',
+    'nonRepudiation',
+    'keyEncipherment',
+    'dataEncipherment',
+    'keyAgreement',
+    'keyCertSign',
+    'crlSign',
+    'encipherOnly',
+    'decipherOnly'
+  ];
+  const usage = {};
+  let anyRecognized = false;
+  for (let bit = 0; bit < names.length; bit += 1) {
+    let enabled = false;
+    if (bit < totalBits) {
+      const byte = node.value[1 + Math.floor(bit / 8)];
+      enabled = (byte & (0x80 >> (bit % 8))) !== 0;
+    }
+    usage[names[bit]] = enabled;
+    if (enabled) anyRecognized = true;
+  }
+  if (!anyRecognized) structureError('KeyUsage does not enable any recognized key usage bit', node, CODE.X509_KEY_USAGE_INVALID);
+  return usage;
+}
+
 function decodeExtension(node, policy) {
   expectSequence(node, 'Extension');
   if (node.children.length < 2 || node.children.length > 3) {
@@ -346,6 +402,7 @@ function decodeExtension(node, policy) {
       extension.crlDistributionPointUrls = urls;
     }
     if (oid === OID.EXTENDED_KEY_USAGE) extension.extendedKeyUsages = decodeEku(valueNode);
+    if (oid === OID.KEY_USAGE) extension.keyUsage = decodeKeyUsage(valueNode);
   } catch (error) {
     if (error instanceof PemCageError) throw error;
     structureError('X.509 extension could not be decoded', node, CODE.X509_EXTENSION_INVALID);
@@ -453,6 +510,81 @@ function collectOidStrings(node, output) {
   }
 }
 
+function looseAlgorithmIdentifier(node) {
+  if (!node || node.tagClass !== 'universal' || node.tagNumber !== 16 || !node.constructed) return null;
+  if (node.children.length < 1 || node.children.length > 2) return null;
+  const first = node.children[0];
+  if (!first || first.tagClass !== 'universal' || first.tagNumber !== 6 || first.constructed) return null;
+  const oid = decodeOidBytes(first.value);
+  if (oid === null) return null;
+  return {
+    oid,
+    params: node.children.length === 2 ? node.children[1] : null
+  };
+}
+
+function explicitWrapperAlgorithm(node) {
+  if (!node || node.tagClass !== 'context' || !node.constructed || node.children.length !== 1) return null;
+  return looseAlgorithmIdentifier(node.children[0]);
+}
+
+function pssDigestFromAlgorithm(node) {
+  const algorithm = looseAlgorithmIdentifier(node);
+  if (algorithm === null) return null;
+  if (![OID.SHA256, OID.SHA384, OID.SHA512].includes(algorithm.oid)) return null;
+  if (algorithm.params !== null && !(algorithm.params.tagClass === 'universal' && algorithm.params.tagNumber === 5 && algorithm.params.length === 0)) return null;
+  return algorithm.oid;
+}
+
+function unsignedIntegerBytesAreValidNegativeFree(node) {
+  return node && node.tagClass === 'universal' && node.tagNumber === 2 && !node.constructed && node.value.length > 0 && (node.value[0] & 0x80) === 0;
+}
+
+function analyzePssParameters(params) {
+  if (params === null) return { malformed: false, insecureSha1: true };
+  if (params.tagClass !== 'universal' || params.tagNumber !== 16 || !params.constructed) return { malformed: true, insecureSha1: false };
+  const fields = new Map();
+  let previousTag = -1;
+  for (const child of params.children) {
+    if (child.tagClass !== 'context' || !child.constructed || child.tagNumber > 3 || fields.has(child.tagNumber) || child.tagNumber <= previousTag) {
+      return { malformed: true, insecureSha1: false };
+    }
+    previousTag = child.tagNumber;
+    fields.set(child.tagNumber, child);
+  }
+  for (const tag of [2, 3]) {
+    if (fields.has(tag) && fields.get(tag).children.length !== 1) return { malformed: true, insecureSha1: false };
+  }
+  if (fields.has(2) && !unsignedIntegerBytesAreValidNegativeFree(fields.get(2).children[0])) {
+    return { malformed: true, insecureSha1: false };
+  }
+  if (fields.has(3)) {
+    const trailer = fields.get(3).children[0];
+    if (!unsignedIntegerBytesAreValidNegativeFree(trailer) || trailer.value.length !== 1 || trailer.value[0] !== 1) {
+      return { malformed: true, insecureSha1: false };
+    }
+  }
+  const hashField = fields.get(0);
+  const mgfField = fields.get(1);
+  if (!hashField || !mgfField) return { malformed: false, insecureSha1: true };
+  const hashAlgorithm = explicitWrapperAlgorithm(hashField);
+  if (hashAlgorithm === null || hashAlgorithm.params !== null && !(hashAlgorithm.params.tagClass === 'universal' && hashAlgorithm.params.tagNumber === 5 && hashAlgorithm.params.length === 0)) {
+    return { malformed: true, insecureSha1: false };
+  }
+  if (![OID.SHA256, OID.SHA384, OID.SHA512].includes(hashAlgorithm.oid)) {
+    return { malformed: false, insecureSha1: true };
+  }
+  const mgfAlgorithm = explicitWrapperAlgorithm(mgfField);
+  if (mgfAlgorithm === null || mgfAlgorithm.oid !== OID.MGF1 || mgfAlgorithm.params === null) {
+    return { malformed: true, insecureSha1: false };
+  }
+  const mgfDigest = pssDigestFromAlgorithm(mgfAlgorithm.params);
+  if (mgfDigest === null || mgfDigest !== hashAlgorithm.oid) {
+    return { malformed: true, insecureSha1: false };
+  }
+  return { malformed: false, insecureSha1: false };
+}
+
 function auditSignatureAlgorithm(cert, findings) {
   if (cert.tbsSignature.oid !== cert.outerSignature.oid || hexLower(cert.tbsSignature.node.value) !== hexLower(cert.outerSignature.node.value)) {
     add(findings, CODE.X509_SIGNATURE_ALGORITHM_MISMATCH, 'inner and outer signature algorithm encodings differ', 'certificate.signatureAlgorithm', PEMCAGE_SEVERITY.CRITICAL);
@@ -467,18 +599,12 @@ function auditSignatureAlgorithm(cert, findings) {
   }
   const params = cert.tbsSignature.params;
   if (metadata.family === 'rsa-pss') {
-    if (params === null) {
-      add(findings, CODE.X509_ALGORITHM_INSECURE, 'RSASSA-PSS without parameters defaults to SHA-1', 'certificate.signatureAlgorithm.parameters', PEMCAGE_SEVERITY.CRITICAL);
-    } else {
-      const oids = [];
-      collectOidStrings(params, oids);
-      if (oids.includes(OID.SHA1)) {
-        add(findings, CODE.X509_ALGORITHM_INSECURE, 'RSASSA-PSS parameters use SHA-1', 'certificate.signatureAlgorithm.parameters', PEMCAGE_SEVERITY.CRITICAL);
-      }
-      const strong = new Set([OID.SHA256, OID.SHA384, OID.SHA512]);
-      if (!oids.some((oid) => strong.has(oid))) {
-        add(findings, CODE.X509_ALGORITHM_PARAMETERS_INVALID, 'RSASSA-PSS parameters do not identify a strong digest', 'certificate.signatureAlgorithm.parameters', PEMCAGE_SEVERITY.ERROR);
-      }
+    const pss = analyzePssParameters(params);
+    if (pss.insecureSha1) {
+      add(findings, CODE.X509_ALGORITHM_INSECURE, 'RSASSA-PSS parameters are absent or use SHA-1 defaults', 'certificate.signatureAlgorithm.parameters', PEMCAGE_SEVERITY.CRITICAL);
+    }
+    if (pss.malformed) {
+      add(findings, CODE.X509_ALGORITHM_PARAMETERS_INVALID, 'RSASSA-PSS parameters are malformed or do not bind a strong digest to MGF1', 'certificate.signatureAlgorithm.parameters', PEMCAGE_SEVERITY.ERROR);
     }
   } else if (metadata.family === 'rsa') {
     if (params !== null && !(params.tagClass === 'universal' && params.tagNumber === 5 && params.length === 0)) {
@@ -706,6 +832,7 @@ function auditUrls(cert, policy, findings) {
 function extensionAudit(cert, policy, findings) {
   const seen = new Set();
   let basicConstraints = null;
+  let keyUsageExtension = null;
   let sanPresent = false;
   let ekuPresent = false;
   let ekuUsages = [];
@@ -713,8 +840,12 @@ function extensionAudit(cert, policy, findings) {
     if (seen.has(extension.oid)) {
       add(findings, CODE.X509_DUPLICATE_EXTENSION, 'certificate contains duplicate extension OIDs', 'certificate.extensions', PEMCAGE_SEVERITY.CRITICAL);
     }
+    if (extension.critical && !PROCESSED_CRITICAL_EXTENSION_OIDS.has(extension.oid)) {
+      add(findings, CODE.X509_CRITICAL_EXTENSION_UNKNOWN, 'certificate contains a critical extension that pemcage does not process', 'certificate.extensions', PEMCAGE_SEVERITY.CRITICAL);
+    }
     seen.add(extension.oid);
     if (extension.oid === OID.BASIC_CONSTRAINTS) basicConstraints = extension;
+    if (extension.oid === OID.KEY_USAGE) keyUsageExtension = extension;
     if (extension.oid === OID.SUBJECT_ALT_NAME) sanPresent = true;
     if (extension.oid === OID.EXTENDED_KEY_USAGE) {
       ekuPresent = true;
@@ -733,6 +864,13 @@ function extensionAudit(cert, policy, findings) {
     if (bc.ca && !basicConstraints.critical) {
       add(findings, CODE.X509_BASIC_CONSTRAINTS_INVALID, 'BasicConstraints on a CA certificate must be critical', 'certificate.extensions.basicConstraints', PEMCAGE_SEVERITY.ERROR);
     }
+  }
+  const keyUsage = keyUsageExtension ? keyUsageExtension.keyUsage : null;
+  if (isCa && (keyUsage === null || keyUsage.keyCertSign !== true)) {
+    add(findings, CODE.X509_KEY_USAGE_INVALID, 'CA certificate does not assert the keyCertSign key usage', 'certificate.extensions.keyUsage', PEMCAGE_SEVERITY.CRITICAL);
+  }
+  if (!isCa && keyUsage !== null && keyUsage.keyCertSign === true) {
+    add(findings, CODE.X509_KEY_USAGE_INVALID, 'non-CA certificate asserts the keyCertSign key usage', 'certificate.extensions.keyUsage', PEMCAGE_SEVERITY.ERROR);
   }
   if (policy.requireCertificateV3 && cert.version !== 3) {
     add(findings, CODE.X509_VERSION_NOT_V3, 'certificate is not X.509 v3', 'certificate.version', PEMCAGE_SEVERITY.ERROR);
@@ -1000,6 +1138,31 @@ export function auditChain(input, options = {}) {
         add(findings, CODE.X509_CHAIN_DUPLICATE, 'certificate chain contains duplicate certificates', 'chain[' + index + ']', PEMCAGE_SEVERITY.ERROR);
       }
       fingerprints.set(fingerprint, index);
+    }
+  }
+  const subjectPositions = new Map();
+  for (let index = 0; index < valid.length; index += 1) {
+    const item = valid[index];
+    if (item === null) continue;
+    const key = item.certificate.subjectKey;
+    if (!subjectPositions.has(key)) subjectPositions.set(key, []);
+    subjectPositions.get(key).push(index);
+  }
+  for (const positions of subjectPositions.values()) {
+    if (positions.length > 1) {
+      add(findings, CODE.X509_CHAIN_LOOP, 'certificate chain repeats a subject identity and cannot be a unique linear path', 'chain[' + positions[1] + ']', PEMCAGE_SEVERITY.ERROR);
+    }
+  }
+  for (let index = 0; index < valid.length; index += 1) {
+    const item = valid[index];
+    if (item === null) continue;
+    const issuerPositions = subjectPositions.get(item.certificate.issuerKey) || [];
+    for (const issuerPosition of issuerPositions) {
+      if (item.certificate.selfIssued && issuerPosition === index) continue;
+      if (issuerPosition !== index + 1) {
+        add(findings, CODE.X509_CHAIN_LOOP, 'certificate chain contains an issuer loop or ambiguous branch', 'chain[' + index + ']', PEMCAGE_SEVERITY.ERROR);
+        break;
+      }
     }
   }
   if (valid[0] && valid[0].certificate.selfIssued && !policy.allowSelfSignedLeaf) {
